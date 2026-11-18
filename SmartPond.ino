@@ -32,6 +32,8 @@ void saveSensorHistory(const SensorData &data);
 
 void updateOLED();
 
+void checkFeedCommand();
+
 // ==========================================
 // FIREBASE
 // ==========================================
@@ -161,9 +163,9 @@ const float TANK_DEPTH_CM = 30.0;
 // ==========================================
 
 const int SERVO_CLOSED_ANGLE = 0;
-const int SERVO_OPEN_ANGLE = 60;
+const int SERVO_OPEN_ANGLE = 58;
 
-const unsigned long FEED_OPEN_MS = 700;
+const unsigned long FEED_OPEN_MS = 1000;
 
 const int SERVO_FREQ = 50;
 const int SERVO_RESOLUTION = 16;
@@ -176,7 +178,7 @@ bool servoReady = false;
 
 const unsigned long SENSOR_INTERVAL = 1000;
 
-const unsigned long FIREBASE_INTERVAL = 2000;
+const unsigned long FIREBASE_INTERVAL = 1000;
 
 const unsigned long OLED_FRAME_INTERVAL = 50;
 
@@ -249,6 +251,16 @@ unsigned long lastHistoryAttempt = 0;
 bool historyAttempted = false;
 
 bool ntpConfigured = false;
+
+// ==========================================
+// FEED NOW COMMAND (FROM APP)
+// ==========================================
+
+const unsigned long FEED_POLL_INTERVAL = 500;
+
+volatile bool feedRequested = false;  // Firebase task -> loop
+volatile bool feedBusy = false;       // loop sedang memberi pakan
+volatile bool feedFinished = false;   // loop -> Firebase task (reset status)
 
 // ==========================================
 // GET SENSOR DATA SNAPSHOT
@@ -1057,6 +1069,8 @@ void feedNow() {
   updateOLED();
 }
 
+
+
 // ==========================================
 // ULTRASONIC DISTANCE
 // MEDIAN OF 5 READINGS
@@ -1562,25 +1576,90 @@ void sensorTask(void *parameter) {
 }
 
 // ==========================================
+// CHECK FEED NOW COMMAND
+// ==========================================
+
+void checkFeedCommand() {
+
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  // Jangan baca perintah baru saat masih proses / belum direset
+  if (feedRequested || feedBusy || feedFinished) return;
+
+  String status = "";
+
+  int code = fb.getString("SmartPond/feeder_status", status);
+
+  // Gagal baca (jaringan / path belum ada)
+  if (code != 200) return;
+
+  status.replace("\"", "");
+  status.trim();
+  status.toUpperCase();
+
+  if (status == "FEEDING") {
+
+    Serial.println("[FEED] Command received from app!");
+
+    feedRequested = true;
+  }
+}
+
+// ==========================================
+// RESET FEED STATUS AFTER FEEDING
+// ==========================================
+
+void finishFeedCommand() {
+
+  if (!feedFinished) return;
+
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  int r1 = fb.setBool("SmartPond/feed_now", false);
+  int r2 = fb.setString("SmartPond/feeder_status", "READY");
+
+  // Kalau gagal, akan dicoba lagi di siklus berikutnya
+  if (r1 == 200 && r2 == 200) {
+
+    feedFinished = false;
+
+    Serial.println("[FEED] Status reset to READY");
+
+  } else {
+
+    Serial.println("[FEED] Failed to reset status, retrying...");
+  }
+}
+
+// ==========================================
 // FREERTOS FIREBASE TASK
 // CORE 0
 // ==========================================
 
 void firebaseTask(void *parameter) {
 
+  unsigned long lastUpdate = 0;
+
   for (;;) {
 
-    // Get latest sensor data
-    SensorData snapshot =
-      getSensorSnapshot();
+    // Cek perintah feed dari aplikasi
+    finishFeedCommand();
+    checkFeedCommand();
 
-    // Send data to Firebase
-    updateFirebase(snapshot);
+    // Upload sensor tiap FIREBASE_INTERVAL
+    if (
+      lastUpdate == 0 ||
+      millis() - lastUpdate >= FIREBASE_INTERVAL
+    ) {
 
-    // Wait before next Firebase update
-    vTaskDelay(
-      pdMS_TO_TICKS(FIREBASE_INTERVAL)
-    );
+      lastUpdate = millis();
+
+      SensorData snapshot = getSensorSnapshot();
+
+      updateFirebase(snapshot);
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(FEED_POLL_INTERVAL));
   }
 }
 
@@ -2315,11 +2394,24 @@ void setup() {
 
 void loop() {
 
+  checkWiFiConnection();
+
   // ----------------------------------
-  // CHECK WIFI
+  // FEED NOW REQUEST FROM APP
   // ----------------------------------
 
-  checkWiFiConnection();
+  if (feedRequested) {
+
+    feedBusy = true;
+    feedRequested = false;
+
+    feedNow();   // servo 58° + animasi, buka 1000 ms, lalu tutup
+
+    feedBusy = false;
+    feedFinished = true;   // task Firebase akan reset status ke READY
+
+    lastOLEDFrame = millis();
+  }
 
   // ----------------------------------
   // OLED ANIMATION
