@@ -156,7 +156,9 @@ DallasTemperature tempSensor(&oneWire);
 // WATER LEVEL CONFIGURATION
 // ==========================================
 
-const float TANK_DEPTH_CM = 30.0;
+// Kalibrasi berdasarkan posisi gabus
+const float EMPTY_DISTANCE_CM = 30.0; // Air kosong
+const float FULL_DISTANCE_CM = 7.0;  // Air penuh
 
 // ==========================================
 // SERVO CONFIGURATION
@@ -165,7 +167,7 @@ const float TANK_DEPTH_CM = 30.0;
 const int SERVO_CLOSED_ANGLE = 0;
 const int SERVO_OPEN_ANGLE = 58;
 
-const unsigned long FEED_OPEN_MS = 1000;
+const unsigned long FEED_OPEN_MS = 300;
 
 const int SERVO_FREQ = 50;
 const int SERVO_RESOLUTION = 16;
@@ -178,7 +180,7 @@ bool servoReady = false;
 
 const unsigned long SENSOR_INTERVAL = 1000;
 
-const unsigned long FIREBASE_INTERVAL = 1000;
+const unsigned long FIREBASE_INTERVAL = 2000;
 
 const unsigned long OLED_FRAME_INTERVAL = 50;
 
@@ -199,8 +201,8 @@ const unsigned long WIFI_STARTUP_TIMEOUT = 15000;
 #define SENSOR_TASK_STACK 4096
 #define FIREBASE_TASK_STACK 10240
 
-#define SENSOR_TASK_PRIORITY 2
-#define FIREBASE_TASK_PRIORITY 1
+#define SENSOR_TASK_PRIORITY 1
+#define FIREBASE_TASK_PRIORITY 2
 
 // Shared sensor data
 
@@ -256,7 +258,7 @@ bool ntpConfigured = false;
 // FEED NOW COMMAND (FROM APP)
 // ==========================================
 
-const unsigned long FEED_POLL_INTERVAL = 500;
+const unsigned long FEED_POLL_INTERVAL = 250;
 
 volatile bool feedRequested = false;  // Firebase task -> loop
 volatile bool feedBusy = false;       // loop sedang memberi pakan
@@ -1237,18 +1239,20 @@ void calculateWaterLevel(
     return;
   }
 
-  float waterHeight =
-    TANK_DEPTH_CM - distance;
+  // Calculate water level percentage
+  level = (
+    (EMPTY_DISTANCE_CM - distance) /
+    (EMPTY_DISTANCE_CM - FULL_DISTANCE_CM)
+  ) * 100.0;
 
-  waterHeight = constrain(
-    waterHeight,
+  // Limit percentage to 0-100%
+  level = constrain(
+    level,
     0.0,
-    TANK_DEPTH_CM
+    100.0
   );
 
-  level =
-    (waterHeight / TANK_DEPTH_CM) * 100.0;
-
+  // Determine water status
   if (level < 20.0) {
 
     snprintf(
@@ -1642,11 +1646,17 @@ void firebaseTask(void *parameter) {
 
   for (;;) {
 
-    // Cek perintah feed dari aplikasi
+    // ----------------------------------
+    // CHECK FEED COMMAND
+    // ----------------------------------
+
     finishFeedCommand();
     checkFeedCommand();
 
-    // Upload sensor tiap FIREBASE_INTERVAL
+    // ----------------------------------
+    // UPLOAD SENSOR DATA
+    // ----------------------------------
+
     if (
       lastUpdate == 0 ||
       millis() - lastUpdate >= FIREBASE_INTERVAL
@@ -1657,9 +1667,19 @@ void firebaseTask(void *parameter) {
       SensorData snapshot = getSensorSnapshot();
 
       updateFirebase(snapshot);
+
+      // Langsung periksa perintah setelah upload selesai
+      finishFeedCommand();
+      checkFeedCommand();
     }
 
-    vTaskDelay(pdMS_TO_TICKS(FEED_POLL_INTERVAL));
+    // ----------------------------------
+    // TASK INTERVAL
+    // ----------------------------------
+
+    vTaskDelay(
+      pdMS_TO_TICKS(FEED_POLL_INTERVAL)
+    );
   }
 }
 
